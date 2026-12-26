@@ -40,43 +40,46 @@ impl EncryptedFileStorage {
         })
     }
 
-    async fn load(&self) -> Result<HashMap<String, String>> {
-        let mut cache = self.cache.lock().await;
-        if let Some(ref data) = *cache {
-            return Ok(data.clone());
+    /// Return the decrypted contents, reading the file on first use. Callers hold the cache lock
+    /// for their whole read-modify-write cycle so concurrent logins cannot drop each other's keys.
+    async fn load<'a>(
+        &self,
+        cache: &'a mut Option<HashMap<String, String>>,
+    ) -> Result<&'a mut HashMap<String, String>> {
+        if cache.is_none() {
+            *cache = Some(self.read_file().await?);
+        }
+        Ok(cache.get_or_insert_with(HashMap::new))
+    }
+
+    async fn read_file(&self) -> Result<HashMap<String, String>> {
+        if !self.path.exists() {
+            return Ok(HashMap::new());
+        }
+        let encrypted = tokio::fs::read(&self.path)
+            .await
+            .with_context(|| format!("failed to read token file: {}", self.path.display()))?;
+        if encrypted.len() < 12 {
+            // File is corrupted or empty — start fresh
+            return Ok(HashMap::new());
         }
 
-        let data = if self.path.exists() {
-            let encrypted = tokio::fs::read(&self.path)
-                .await
-                .with_context(|| format!("failed to read token file: {}", self.path.display()))?;
-
-            if encrypted.len() < 12 {
-                // File is corrupted or empty — start fresh
-                HashMap::new()
-            } else {
-                let (nonce_bytes, ciphertext) = encrypted.split_at(12);
-                let nonce = Nonce::from_slice(nonce_bytes);
-
-                let plaintext = self
-                    .cipher
-                    .decrypt(nonce, ciphertext)
-                    .map_err(|_| anyhow::anyhow!("failed to decrypt token file — key mismatch or corruption"))?;
-
-                serde_json::from_slice(&plaintext)
-                    .context("failed to parse decrypted token data")?
-            }
-        } else {
-            HashMap::new()
-        };
-
-        *cache = Some(data.clone());
-        Ok(data)
+        let (nonce_bytes, ciphertext) = encrypted.split_at(12);
+        let plaintext = self
+            .cipher
+            .decrypt(Nonce::from_slice(nonce_bytes), ciphertext)
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "failed to decrypt token file {} — it is damaged, or the host or user name \
+                     changed. Move it away and log in again",
+                    self.path.display()
+                )
+            })?;
+        serde_json::from_slice(&plaintext).context("failed to parse decrypted token data")
     }
 
     async fn save(&self, data: &HashMap<String, String>) -> Result<()> {
-        let plaintext =
-            serde_json::to_vec(data).context("failed to serialize token data")?;
+        let plaintext = serde_json::to_vec(data).context("failed to serialize token data")?;
 
         let mut nonce_bytes = [0u8; 12];
         rand::thread_rng().fill_bytes(&mut nonce_bytes);
@@ -91,34 +94,32 @@ impl EncryptedFileStorage {
         out.extend_from_slice(&nonce_bytes);
         out.extend_from_slice(&ciphertext);
 
-        tokio::fs::write(&self.path, &out)
-            .await
-            .with_context(|| format!("failed to write token file: {}", self.path.display()))?;
-
-        let mut cache = self.cache.lock().await;
-        *cache = Some(data.clone());
-
-        Ok(())
+        crate::settings::write_atomic(&self.path, &out)
+            .with_context(|| format!("failed to write token file: {}", self.path.display()))
     }
 }
 
 #[async_trait]
 impl TokenStorage for EncryptedFileStorage {
     async fn get(&self, key: &str) -> Result<Option<String>> {
-        let data = self.load().await?;
-        Ok(data.get(key).cloned())
+        let mut cache = self.cache.lock().await;
+        Ok(self.load(&mut cache).await?.get(key).cloned())
     }
 
     async fn set(&self, key: &str, value: &str) -> Result<()> {
-        let mut data = self.load().await?;
+        let mut cache = self.cache.lock().await;
+        let data = self.load(&mut cache).await?;
         data.insert(key.to_string(), value.to_string());
-        self.save(&data).await
+        self.save(data).await
     }
 
     async fn delete(&self, key: &str) -> Result<()> {
-        let mut data = self.load().await?;
-        data.remove(key);
-        self.save(&data).await
+        let mut cache = self.cache.lock().await;
+        let data = self.load(&mut cache).await?;
+        if data.remove(key).is_none() {
+            return Ok(());
+        }
+        self.save(data).await
     }
 }
 
@@ -140,4 +141,28 @@ fn derive_machine_key() -> [u8; 32] {
     hasher.update(b"mcp-auth-proxy-token-storage-v1");
 
     hasher.finalize().into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn concurrent_writes_keep_every_key() {
+        let path = crate::test_util::temp_dir().join("tokens.enc");
+        let storage = Arc::new(EncryptedFileStorage::new(path.clone()).unwrap());
+        let writes = (0..20).map(|i| {
+            let storage = storage.clone();
+            tokio::spawn(async move { storage.set(&format!("k{i}"), "v").await.unwrap() })
+        });
+        for write in writes.collect::<Vec<_>>() {
+            write.await.unwrap();
+        }
+
+        let reloaded = EncryptedFileStorage::new(path).unwrap();
+        for i in 0..20 {
+            assert_eq!(reloaded.get(&format!("k{i}")).await.unwrap().as_deref(), Some("v"));
+        }
+    }
 }

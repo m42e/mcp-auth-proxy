@@ -1,7 +1,7 @@
 use serde_json::Value;
 use tracing::info;
 
-const MAX_LOG_CHARS: usize = 16 * 1024;
+const MAX_LOG_BYTES: usize = 16 * 1024;
 
 pub fn log_request(upstream: &str, transport: &str, payload: &[u8]) {
     info!(
@@ -66,12 +66,31 @@ fn format_payload(payload: &[u8]) -> String {
 }
 
 fn truncate(mut text: String) -> String {
-    if text.len() <= MAX_LOG_CHARS {
+    if text.len() <= MAX_LOG_BYTES {
         return text;
     }
 
-    let omitted = text.len() - MAX_LOG_CHARS;
-    text.truncate(MAX_LOG_CHARS);
-    text.push_str(&format!("\n... <truncated {} chars>", omitted));
+    // String::truncate panics unless the cut lands on a character boundary.
+    let mut end = MAX_LOG_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let omitted = text.len() - end;
+    text.truncate(end);
+    text.push_str(&format!("\n... <truncated {} bytes>", omitted));
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{truncate, MAX_LOG_BYTES};
+
+    #[test]
+    fn truncates_multibyte_text_at_any_offset() {
+        for offset in 0..4 {
+            let text = "a".repeat(offset) + &"€".repeat(MAX_LOG_BYTES);
+            let truncated = truncate(text);
+            assert!(truncated.contains("<truncated"));
+        }
+    }
 }

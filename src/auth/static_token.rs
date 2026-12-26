@@ -92,11 +92,17 @@ impl AuthStrategy for StaticTokenAuth {
         Ok(vec![(self.header_name.clone(), value)])
     }
 
-    async fn handle_unauthorized(&self) -> Result<()> {
-        // Evict cache so next request re-resolves the credential
-        debug!("upstream returned 401 — evicting cached credential");
+    async fn handle_unauthorized(&self, rejected: &[(String, String)]) -> Result<()> {
+        // Evict the rejected value so the next request re-resolves the credential — unless
+        // another request already has.
         let mut cache = self.cached.write().await;
-        *cache = None;
+        if cache
+            .as_ref()
+            .is_some_and(|cached| rejected.iter().any(|(_, value)| *value == cached.value))
+        {
+            debug!("upstream returned 401 — evicting cached credential");
+            *cache = None;
+        }
         Ok(())
     }
 }

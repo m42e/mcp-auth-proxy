@@ -1,9 +1,9 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use tokio::process::Command;
-use tracing::{debug, warn};
+use tracing::debug;
 
-use super::CredentialProvider;
+use super::{run_cli, CredentialProvider};
 
 /// Bitwarden credential provider using the `bw` CLI.
 ///
@@ -13,75 +13,71 @@ use super::CredentialProvider;
 /// - Interactive unlock
 ///
 /// References are item search terms (name, ID, or URI).
-pub struct BitwardenProvider;
+pub struct BitwardenProvider {
+    /// One `bw` call at a time: login and unlock change shared CLI state.
+    cli: tokio::sync::Mutex<()>,
+}
 
 impl BitwardenProvider {
     pub fn new() -> Self {
-        Self
+        Self {
+            cli: Default::default(),
+        }
     }
 
     /// Ensure the vault is unlocked and return the session token.
     async fn get_session(&self) -> Result<Option<String>> {
         // Check if BW_SESSION is already set
-        if let Ok(session) = std::env::var("BW_SESSION") {
-            if !session.is_empty() {
-                return Ok(Some(session));
-            }
+        if let Some(session) = env_non_empty("BW_SESSION") {
+            return Ok(Some(session));
         }
 
         // Check vault status
-        let output = Command::new("bw")
-            .arg("status")
-            .output()
-            .await
-            .context("failed to execute `bw` CLI — is Bitwarden CLI installed?")?;
+        let output = run_cli(Command::new("bw").arg("status"), "bw status").await?;
+        let status = String::from_utf8_lossy(&output.stdout);
+        let mut locked = status.contains("\"locked\"");
 
-        let status_str = String::from_utf8_lossy(&output.stdout);
-
-        if status_str.contains("\"unauthenticated\"") {
+        if status.contains("\"unauthenticated\"") {
             // Try API key login if env vars are set
-            if std::env::var("BW_CLIENTID").is_ok() && std::env::var("BW_CLIENTSECRET").is_ok() {
-                let login_output = Command::new("bw")
-                    .args(["login", "--apikey"])
-                    .output()
-                    .await
-                    .context("bw login --apikey failed")?;
-
-                if !login_output.status.success() {
-                    let stderr = String::from_utf8_lossy(&login_output.stderr);
-                    anyhow::bail!("Bitwarden API key login failed: {}", stderr.trim());
-                }
-            } else {
+            if env_non_empty("BW_CLIENTID").is_none() || env_non_empty("BW_CLIENTSECRET").is_none()
+            {
                 anyhow::bail!(
                     "Bitwarden vault is not authenticated. Run `bw login` or set BW_CLIENTID + BW_CLIENTSECRET"
                 );
             }
+            let login =
+                run_cli(Command::new("bw").args(["login", "--apikey"]), "bw login --apikey").await?;
+            if !login.status.success() {
+                anyhow::bail!("Bitwarden API key login failed: {}", stderr_text(&login));
+            }
+            // An API key login leaves the vault locked.
+            locked = true;
         }
 
-        if status_str.contains("\"locked\"") {
-            // Try unlocking with password from env
-            if let Ok(password) = std::env::var("BW_PASSWORD") {
-                let unlock_output = Command::new("bw")
-                    .args(["unlock", "--passwordenv", "BW_PASSWORD", "--raw"])
-                    .output()
-                    .await
-                    .context("bw unlock failed")?;
-
-                if unlock_output.status.success() {
-                    let session = String::from_utf8(unlock_output.stdout)
-                        .context("bw unlock returned non-UTF-8")?;
-                    let session = session.trim().to_string();
-                    if !session.is_empty() {
-                        return Ok(Some(session));
-                    }
-                }
-                let _ = password; // suppress unused warning
+        if locked {
+            if env_non_empty("BW_PASSWORD").is_none() {
+                anyhow::bail!(
+                    "Bitwarden vault is locked. Set BW_PASSWORD, or run `bw unlock` and set BW_SESSION"
+                );
             }
-
-            warn!("Bitwarden vault is locked and no BW_PASSWORD env var set");
-            anyhow::bail!(
-                "Bitwarden vault is locked. Set BW_PASSWORD env var or run `bw unlock`"
-            );
+            let unlock = run_cli(
+                Command::new("bw").args(["unlock", "--passwordenv", "BW_PASSWORD", "--raw"]),
+                "bw unlock",
+            )
+            .await?;
+            if !unlock.status.success() {
+                anyhow::bail!(
+                    "Bitwarden could not unlock the vault with BW_PASSWORD: {}",
+                    stderr_text(&unlock)
+                );
+            }
+            let session =
+                String::from_utf8(unlock.stdout).context("bw unlock returned non-UTF-8")?;
+            let session = session.trim();
+            if session.is_empty() {
+                anyhow::bail!("`bw unlock` succeeded but returned no session key");
+            }
+            return Ok(Some(session.to_string()));
         }
 
         // Vault is unlocked without a session token (might work for some commands)
@@ -89,24 +85,38 @@ impl BitwardenProvider {
     }
 }
 
+fn env_non_empty(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+fn stderr_text(output: &std::process::Output) -> String {
+    String::from_utf8_lossy(&output.stderr).trim().to_string()
+}
+
+/// Build a `bw` command. The session key goes in the environment: arguments are visible to
+/// other local users.
+fn bw(session: &Option<String>, args: &[&str]) -> Command {
+    let mut command = Command::new("bw");
+    command.args(args);
+    if let Some(session) = session {
+        command.env("BW_SESSION", session);
+    }
+    command
+}
+
 #[async_trait]
 impl CredentialProvider for BitwardenProvider {
     async fn resolve(&self, reference: &str) -> Result<String> {
         debug!(reference, "resolving Bitwarden credential");
 
+        let _guard = self.cli.lock().await;
         let session = self.get_session().await?;
 
-        let mut cmd = Command::new("bw");
-        cmd.args(["get", "password", reference]);
-
-        if let Some(ref session_token) = session {
-            cmd.args(["--session", session_token]);
-        }
-
-        let output = cmd
-            .output()
-            .await
-            .context("failed to execute `bw get password`")?;
+        let output = run_cli(
+            &mut bw(&session, &["get", "password", reference]),
+            "bw get password",
+        )
+        .await?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -140,17 +150,7 @@ impl BitwardenProvider {
             (reference, None)
         };
 
-        let mut cmd = Command::new("bw");
-        cmd.args(["get", "item", item_name]);
-
-        if let Some(ref session_token) = session {
-            cmd.args(["--session", session_token]);
-        }
-
-        let output = cmd
-            .output()
-            .await
-            .context("failed to execute `bw get item`")?;
+        let output = run_cli(&mut bw(session, &["get", "item", item_name]), "bw get item").await?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);

@@ -1,14 +1,14 @@
+use std::time::Duration;
+
 use anyhow::{Context, Result};
-use axum::{
-    body::Body,
-    extract::Request,
-    response::{IntoResponse, Response},
-};
+use axum::{body::Body, response::Response};
+use bytes::Bytes;
 use futures_util::StreamExt;
-use http::{header, HeaderName, HeaderValue, Method};
+use http::{header, HeaderMap, HeaderName, HeaderValue, Method};
 use reqwest::Client;
 use serde_json::Value;
 use tracing::{debug, warn};
+use url::Url;
 
 use crate::mcp_logging;
 use crate::mcp_protocol::{
@@ -16,125 +16,168 @@ use crate::mcp_protocol::{
     MODERN_PROTOCOL_VERSION,
 };
 
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Limit for each request the proxy itself makes to list tools.
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upper bound on tools/list pages, in case a server never stops returning cursors.
+const MAX_TOOL_PAGES: usize = 100;
+
+/// Request headers that stay between the client and the proxy.
+const DROPPED_REQUEST_HEADERS: [HeaderName; 13] = [
+    // Set by the HTTP client for the new connection.
+    header::HOST,
+    header::CONTENT_LENGTH,
+    // Hop-by-hop.
+    header::CONNECTION,
+    HeaderName::from_static("keep-alive"),
+    header::PROXY_AUTHENTICATE,
+    header::PROXY_AUTHORIZATION,
+    header::TE,
+    header::TRAILER,
+    header::TRANSFER_ENCODING,
+    header::UPGRADE,
+    // The client's own credentials are for the proxy; the upstream gets the injected ones.
+    header::AUTHORIZATION,
+    header::COOKIE,
+    // The proxy reads and filters responses, so they must not be compressed.
+    header::ACCEPT_ENCODING,
+];
+
+const DROPPED_RESPONSE_HEADERS: [HeaderName; 7] = [
+    header::CONNECTION,
+    HeaderName::from_static("keep-alive"),
+    header::PROXY_AUTHENTICATE,
+    header::TRAILER,
+    header::TRANSFER_ENCODING,
+    header::UPGRADE,
+    // The proxy holds the credentials. Passing the challenge on would make the client start a
+    // login of its own.
+    header::WWW_AUTHENTICATE,
+];
+
+/// The upstream answered 401. Holds the beginning of the response.
+#[derive(Debug, thiserror::Error)]
+#[error("the upstream rejected the credential (HTTP 401): {0}")]
+pub struct CredentialRejected(pub String);
+
+/// The client request to forward. Cheap to clone, so it can be sent again after a 401.
+#[derive(Clone)]
+pub struct ProxyRequest {
+    pub method: Method,
+    /// Path below the upstream's prefix; empty if the request was for the prefix itself.
+    pub path: String,
+    pub query: Option<String>,
+    pub headers: HeaderMap,
+    pub body: Bytes,
+}
+
 /// HTTP upstream transport — forwards requests to an HTTP MCP server.
 pub struct HttpUpstream {
     client: Client,
-    base_url: String,
+    base_url: Url,
     upstream_name: String,
     log_mcp_traffic: bool,
+    request_timeout: Duration,
 }
 
 impl HttpUpstream {
-    pub fn new(upstream_name: String, base_url: String, log_mcp_traffic: bool) -> Result<Self> {
+    pub fn new(
+        upstream_name: String,
+        base_url: &str,
+        log_mcp_traffic: bool,
+        request_timeout: Duration,
+    ) -> Result<Self> {
         let client = Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::custom(follow_same_host))
             .build()
             .context("failed to create HTTP client for upstream")?;
-
-        // Normalize: strip trailing slash
-        let base_url = base_url.trim_end_matches('/').to_string();
+        let base_url =
+            Url::parse(base_url).with_context(|| format!("invalid upstream URL '{base_url}'"))?;
 
         Ok(Self {
             client,
             base_url,
             upstream_name,
             log_mcp_traffic,
+            request_timeout,
         })
     }
 
+    /// The configured URL.
     pub fn url(&self) -> &str {
-        &self.base_url
+        self.base_url.as_str()
+    }
+
+    /// The configured URL without parts that may hold secrets, for messages.
+    pub fn display_url(&self) -> String {
+        let mut url = self.base_url.clone();
+        url.set_query(None);
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+        url.to_string()
+    }
+
+    /// The upstream URL for a request below the prefix. A request for the prefix itself goes to
+    /// exactly the configured URL.
+    fn request_url(&self, path: &str, query: Option<&str>) -> Url {
+        let mut url = self.base_url.clone();
+        if !path.is_empty() {
+            let joined = format!("{}{}", url.path().trim_end_matches('/'), path);
+            url.set_path(&joined);
+        }
+        if let Some(query) = query {
+            let combined = match url.query() {
+                Some(base) => format!("{base}&{query}"),
+                None => query.to_string(),
+            };
+            url.set_query(Some(&combined));
+        }
+        url
     }
 
     pub async fn forward(
         &self,
-        request: Request<Body>,
+        request: ProxyRequest,
         auth_headers: &[(String, String)],
     ) -> Result<Response> {
-        let method = request.method().clone();
-        let path = request.uri().path();
-        let query = request.uri().query();
+        let url = self.request_url(&request.path, request.query.as_deref());
+        debug!(upstream = %self.upstream_name, method = %request.method, path = %url.path(), "forwarding to HTTP upstream");
 
-        // Build upstream URL
-        let upstream_url = if let Some(q) = query {
-            format!("{}{}?{}", self.base_url, path, q)
-        } else {
-            format!("{}{}", self.base_url, path)
-        };
-
-        debug!(url = %upstream_url, method = %method, "forwarding to HTTP upstream");
-
-        // Build upstream request
-        let mut upstream_req = self.client.request(convert_method(&method), &upstream_url);
-
-        // Forward headers (except Host and Connection)
-        let headers = request.headers();
-        for (name, value) in headers.iter() {
-            if name == header::HOST || name == header::CONNECTION {
-                continue;
-            }
-            if let Ok(name) = reqwest::header::HeaderName::from_bytes(name.as_str().as_bytes()) {
-                if let Ok(value) = reqwest::header::HeaderValue::from_bytes(value.as_bytes()) {
-                    upstream_req = upstream_req.header(name, value);
-                }
-            }
+        let mut headers = request.headers;
+        for name in &DROPPED_REQUEST_HEADERS {
+            headers.remove(name);
         }
-
-        // Inject auth headers
-        for (name, value) in auth_headers {
-            upstream_req = upstream_req.header(name.as_str(), value.as_str());
-        }
-
-        // Forward body
-        let body_bytes = axum::body::to_bytes(request.into_body(), usize::MAX)
-            .await
-            .context("failed to read request body")?;
+        insert_auth_headers(&mut headers, auth_headers)?;
 
         if self.log_mcp_traffic {
-            mcp_logging::log_request(&self.upstream_name, "http", &body_bytes);
+            mcp_logging::log_request(&self.upstream_name, "http", &request.body);
         }
 
-        if !body_bytes.is_empty() {
-            upstream_req = upstream_req.body(body_bytes);
+        // A GET opens a listening stream, which may stay silent for as long as it likes.
+        let timeout = (request.method != Method::GET).then_some(self.request_timeout);
+        let mut upstream_req = self.client.request(request.method, url).headers(headers);
+        if !request.body.is_empty() {
+            upstream_req = upstream_req.body(request.body);
         }
 
-        // Send request
-        let upstream_resp = upstream_req
-            .send()
-            .await
-            .context("failed to send request to upstream")?;
+        let upstream_resp = with_timeout(timeout, upstream_req.send()).await?;
 
-        // Convert response back
         let status = upstream_resp.status();
-        let resp_headers = upstream_resp.headers().clone();
-
-        // Check if this is a streaming response (SSE)
-        let is_sse = resp_headers
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(|ct| ct.contains("text/event-stream"))
-            .unwrap_or(false);
-
-        let mut response_builder = Response::builder().status(status.as_u16());
-
-        // Forward response headers
-        for (name, value) in resp_headers.iter() {
-            if name == reqwest::header::TRANSFER_ENCODING {
-                continue;
-            }
-            if let Ok(name) = HeaderName::from_bytes(name.as_str().as_bytes()) {
-                if let Ok(value) = HeaderValue::from_bytes(value.as_bytes()) {
-                    response_builder = response_builder.header(name, value);
-                }
+        let mut response = Response::builder().status(status);
+        for (name, value) in upstream_resp.headers() {
+            if !DROPPED_RESPONSE_HEADERS.contains(name) {
+                response = response.header(name, value);
             }
         }
 
-        if is_sse {
-            // Stream SSE responses
+        let content_type = upstream_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok());
+        let body = if content_type.is_some_and(|ct| ct.contains("text/event-stream")) {
             debug!("streaming SSE response from upstream");
             if self.log_mcp_traffic {
-                let content_type = resp_headers
-                    .get(reqwest::header::CONTENT_TYPE)
-                    .and_then(|value| value.to_str().ok());
                 mcp_logging::log_streaming_response(
                     &self.upstream_name,
                     "http",
@@ -142,41 +185,83 @@ impl HttpUpstream {
                     content_type,
                 );
             }
-            let stream = upstream_resp
-                .bytes_stream()
-                .map(|result| result.map_err(|e| std::io::Error::other(e.to_string())));
-            let body = Body::from_stream(stream);
-            Ok(response_builder.body(body).unwrap().into_response())
+            Body::from_stream(
+                upstream_resp
+                    .bytes_stream()
+                    .map(|result| result.map_err(|e| std::io::Error::other(e.without_url()))),
+            )
         } else {
-            // Buffer non-streaming responses
-            let body_bytes = upstream_resp
-                .bytes()
+            let bytes = with_timeout(timeout, upstream_resp.bytes())
                 .await
-                .context("failed to read upstream response body")?;
+                .context("failed to read the response")?;
             if self.log_mcp_traffic {
                 mcp_logging::log_response(
                     &self.upstream_name,
                     "http",
                     Some(status.as_u16()),
-                    body_bytes.as_ref(),
+                    &bytes,
                 );
             }
-            let body = Body::from(body_bytes);
-            Ok(response_builder.body(body).unwrap().into_response())
-        }
+            Body::from(bytes)
+        };
+        response.body(body).context("invalid upstream response")
     }
 }
 
-fn convert_method(method: &Method) -> reqwest::Method {
-    match *method {
-        Method::GET => reqwest::Method::GET,
-        Method::POST => reqwest::Method::POST,
-        Method::PUT => reqwest::Method::PUT,
-        Method::DELETE => reqwest::Method::DELETE,
-        Method::PATCH => reqwest::Method::PATCH,
-        Method::HEAD => reqwest::Method::HEAD,
-        Method::OPTIONS => reqwest::Method::OPTIONS,
-        _ => reqwest::Method::GET,
+/// Await an HTTP operation with an optional time limit. URLs are removed from errors because
+/// they may contain secrets.
+async fn with_timeout<T>(
+    timeout: Option<Duration>,
+    operation: impl std::future::Future<Output = reqwest::Result<T>>,
+) -> Result<T> {
+    let result = match timeout {
+        Some(limit) => tokio::time::timeout(limit, operation).await.map_err(|_| {
+            anyhow::anyhow!("no response within {}s", limit.as_secs())
+        })?,
+        None => operation.await,
+    };
+    result.map_err(|e| {
+        let connect = e.is_connect();
+        let error = anyhow::Error::new(e.without_url());
+        if connect {
+            error.context("could not connect")
+        } else {
+            error
+        }
+    })
+}
+
+/// Set the injected headers, replacing any value the client sent under the same name.
+fn insert_auth_headers(headers: &mut HeaderMap, auth: &[(String, String)]) -> Result<()> {
+    for (name, value) in auth {
+        let header = HeaderName::from_bytes(name.as_bytes())
+            .with_context(|| format!("invalid HTTP header name '{name}'"))?;
+        let mut value = HeaderValue::from_str(value).map_err(|_| {
+            anyhow::anyhow!(
+                "the credential for header '{name}' contains characters that are not allowed in \
+                 HTTP headers, such as a line break"
+            )
+        })?;
+        value.set_sensitive(true);
+        headers.insert(header, value);
+    }
+    Ok(())
+}
+
+/// Injected credentials follow redirects, so only follow them within the same server
+/// (or to HTTPS on the same host).
+fn follow_same_host(attempt: reqwest::redirect::Attempt<'_>) -> reqwest::redirect::Action {
+    let next = attempt.url();
+    let trusted = attempt.previous().last().is_some_and(|previous| {
+        next.host_str() == previous.host_str()
+            && ((next.scheme() == previous.scheme()
+                && next.port_or_known_default() == previous.port_or_known_default())
+                || (previous.scheme() == "http" && next.scheme() == "https"))
+    });
+    if trusted && attempt.previous().len() < 10 {
+        attempt.follow()
+    } else {
+        attempt.stop()
     }
 }
 
@@ -198,10 +283,14 @@ impl HttpUpstream {
             .and_then(|value| value.pointer("/error/code"))
             .and_then(Value::as_i64)
             == Some(-32601);
-        if reply.status == reqwest::StatusCode::UNAUTHORIZED
-            || reply.status == reqwest::StatusCode::FORBIDDEN
-        {
-            anyhow::bail!("MCP discovery failed with HTTP {}", reply.status);
+        if reply.status == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(anyhow::Error::new(CredentialRejected(excerpt(&reply.body))));
+        }
+        if reply.status == reqwest::StatusCode::FORBIDDEN {
+            anyhow::bail!(
+                "the credential does not allow access (HTTP 403): {}",
+                excerpt(&reply.body)
+            );
         }
 
         if let Some(response) = response {
@@ -255,7 +344,7 @@ impl HttpUpstream {
             anyhow::bail!(
                 "MCP discovery failed with HTTP {}: {}",
                 reply.status,
-                String::from_utf8_lossy(&reply.body)
+                excerpt(&reply.body)
             );
         }
 
@@ -271,21 +360,36 @@ impl HttpUpstream {
         version: &str,
     ) -> Result<Vec<Value>> {
         let request = modern_request("tools/list", serde_json::json!("tools-1"), version);
-        let reply = self
-            .post_jsonrpc(&request, auth_headers, Some(version), None)
-            .await?;
-        let response = parse_jsonrpc_response(&reply).with_context(|| {
-            format!(
-                "failed to parse tools/list response (HTTP {})",
-                reply.status
-            )
-        })?;
-        ensure_success(&reply, &response, "tools/list")?;
-        Ok(response
-            .pointer("/result/tools")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default())
+        self.fetch_tool_pages(request, auth_headers, Some(version), None)
+            .await
+    }
+
+    /// Send a tools/list request and follow its cursors until the list is complete.
+    async fn fetch_tool_pages(
+        &self,
+        mut request: Value,
+        auth_headers: &[(String, String)],
+        protocol_version: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<Vec<Value>> {
+        let mut tools = Vec::new();
+        for _ in 0..MAX_TOOL_PAGES {
+            let reply = self
+                .post_jsonrpc(&request, auth_headers, protocol_version, session_id)
+                .await?;
+            let response = parse_jsonrpc_response(&reply).with_context(|| {
+                format!(
+                    "failed to parse tools/list response (HTTP {})",
+                    reply.status
+                )
+            })?;
+            ensure_success(&reply, &response, "tools/list")?;
+            match append_tool_page(&mut tools, &response) {
+                Some(cursor) => request["params"]["cursor"] = cursor,
+                None => return Ok(tools),
+            }
+        }
+        anyhow::bail!("tools/list did not finish after {MAX_TOOL_PAGES} pages")
     }
 
     async fn fetch_legacy_tools(
@@ -342,22 +446,10 @@ impl HttpUpstream {
             "jsonrpc": "2.0",
             "method": "tools/list",
             "id": 2,
+            "params": {},
         });
-        let tools_reply = self
-            .post_jsonrpc(&tools_body, auth_headers, legacy_version_header, session_id)
-            .await?;
-        let response = parse_jsonrpc_response(&tools_reply).with_context(|| {
-            format!(
-                "failed to parse tools/list response (HTTP {})",
-                tools_reply.status
-            )
-        })?;
-        ensure_success(&tools_reply, &response, "tools/list")?;
-        Ok(response
-            .pointer("/result/tools")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default())
+        self.fetch_tool_pages(tools_body, auth_headers, legacy_version_header, session_id)
+            .await
     }
 
     async fn post_jsonrpc(
@@ -377,58 +469,76 @@ impl HttpUpstream {
             mcp_logging::log_request(&self.upstream_name, "http", &payload);
         }
 
-        let mut request = self
-            .client
-            .post(&self.base_url)
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json, text/event-stream");
-
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::ACCEPT,
+            HeaderValue::from_static("application/json, text/event-stream"),
+        );
         if let Some(version) = protocol_version {
-            request = request.header("MCP-Protocol-Version", version);
+            headers.insert("mcp-protocol-version", HeaderValue::from_str(version)?);
             if message.pointer("/params/_meta").is_some() {
-                request = request.header("Mcp-Method", method);
+                headers.insert("mcp-method", HeaderValue::from_str(method)?);
             }
         }
         if let Some(session_id) = session_id {
-            request = request.header("Mcp-Session-Id", session_id);
+            headers.insert("mcp-session-id", HeaderValue::from_str(session_id)?);
         }
-        for (name, value) in auth_headers {
-            request = request.header(name.as_str(), value.as_str());
-        }
+        insert_auth_headers(&mut headers, auth_headers)?;
 
-        let response = request
-            .json(message)
-            .send()
+        let reply = async {
+            let mut response = self
+                .client
+                .post(self.base_url.clone())
+                .headers(headers)
+                .json(message)
+                .send()
+                .await?;
+            let header_text = |name: &str| {
+                let value = response.headers().get(name)?;
+                value.to_str().ok().map(str::to_owned)
+            };
+            let mut reply = HttpRpcReply {
+                status: response.status(),
+                session_id: header_text("mcp-session-id"),
+                content_type: header_text("content-type"),
+                body: Vec::new(),
+            };
+            while let Some(chunk) = response.chunk().await? {
+                reply.body.extend_from_slice(&chunk);
+                // Servers may keep an event stream open after the answer has arrived.
+                if reply.is_sse() && chunk.ends_with(b"\n") && parse_jsonrpc_response(&reply).is_ok()
+                {
+                    break;
+                }
+            }
+            Ok(reply)
+        };
+        let reply = with_timeout(Some(DISCOVERY_TIMEOUT), reply)
             .await
-            .context("failed to send MCP request")?;
-        let status = response.status();
-        let session_id = response
-            .headers()
-            .get("mcp-session-id")
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        let content_type = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        let body = response
-            .bytes()
-            .await
-            .context("failed to read MCP response")?
-            .to_vec();
+            .with_context(|| format!("MCP request '{method}' failed"))?;
 
         if self.log_mcp_traffic {
-            mcp_logging::log_response(&self.upstream_name, "http", Some(status.as_u16()), &body);
+            mcp_logging::log_response(
+                &self.upstream_name,
+                "http",
+                Some(reply.status.as_u16()),
+                &reply.body,
+            );
         }
 
-        Ok(HttpRpcReply {
-            status,
-            session_id,
-            content_type,
-            body,
-        })
+        Ok(reply)
     }
+}
+
+/// Collect the tools of one tools/list page and return the cursor of the next, if any.
+pub fn append_tool_page(tools: &mut Vec<Value>, response: &Value) -> Option<Value> {
+    if let Some(page) = response.pointer("/result/tools").and_then(Value::as_array) {
+        tools.extend(page.iter().cloned());
+    }
+    response
+        .pointer("/result/nextCursor")
+        .filter(|cursor| cursor.is_string())
+        .cloned()
 }
 
 struct HttpRpcReply {
@@ -438,15 +548,18 @@ struct HttpRpcReply {
     body: Vec<u8>,
 }
 
-fn parse_jsonrpc_response(reply: &HttpRpcReply) -> Result<Value> {
-    let is_sse = reply
-        .content_type
-        .as_deref()
-        .map(|content_type| content_type.contains("text/event-stream"))
-        .unwrap_or(false);
+impl HttpRpcReply {
+    fn is_sse(&self) -> bool {
+        self.content_type
+            .as_deref()
+            .is_some_and(|content_type| content_type.contains("text/event-stream"))
+    }
+}
 
-    if !is_sse {
-        return serde_json::from_slice(&reply.body).context("response body is not valid JSON");
+fn parse_jsonrpc_response(reply: &HttpRpcReply) -> Result<Value> {
+    if !reply.is_sse() {
+        return serde_json::from_slice(&reply.body)
+            .with_context(|| format!("expected JSON, got: {}", excerpt(&reply.body)));
     }
 
     let text = String::from_utf8_lossy(&reply.body);
@@ -457,7 +570,7 @@ fn parse_jsonrpc_response(reply: &HttpRpcReply) -> Result<Value> {
                 let data = data_lines.join("\n");
                 data_lines.clear();
                 if let Ok(value) = serde_json::from_str::<Value>(&data) {
-                    if value.get("id").is_some() || value.get("error").is_some() {
+                    if value.get("result").is_some() || value.get("error").is_some() {
                         return Ok(value);
                     }
                 }
@@ -475,8 +588,56 @@ fn ensure_success(reply: &HttpRpcReply, response: &Value, method: &str) -> Resul
         let detail = response
             .get("error")
             .map(Value::to_string)
-            .unwrap_or_else(|| String::from_utf8_lossy(&reply.body).into_owned());
+            .unwrap_or_else(|| excerpt(&reply.body));
         anyhow::bail!("{} failed with HTTP {}: {}", method, reply.status, detail);
     }
     Ok(())
+}
+
+/// The beginning of a response body, for error messages.
+pub fn excerpt(body: &[u8]) -> String {
+    const MAX_CHARS: usize = 300;
+    let text = String::from_utf8_lossy(body);
+    let text = text.trim();
+    if text.is_empty() {
+        return "<empty response>".to_string();
+    }
+    let mut excerpt: String = text.chars().take(MAX_CHARS).collect();
+    if excerpt.len() < text.len() {
+        excerpt.push('…');
+    }
+    excerpt
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn upstream(url: &str) -> HttpUpstream {
+        HttpUpstream::new("u".into(), url, false, Duration::from_secs(1)).unwrap()
+    }
+
+    #[test]
+    fn builds_request_urls() {
+        let url = |base, path, query| upstream(base).request_url(path, query).to_string();
+        assert_eq!(url("https://x/mcp", "", None), "https://x/mcp");
+        assert_eq!(url("https://x/mcp/", "", None), "https://x/mcp/");
+        assert_eq!(url("https://x/mcp/", "/a/", None), "https://x/mcp/a/");
+        assert_eq!(url("https://x", "/a", Some("b=1")), "https://x/a?b=1");
+        assert_eq!(url("https://x/mcp?k=1", "/a%20b", Some("c=2")), "https://x/mcp/a%20b?k=1&c=2");
+    }
+
+    #[test]
+    fn display_url_hides_secrets() {
+        let upstream = upstream("https://user:pw@x/mcp?key=secret");
+        assert_eq!(upstream.display_url(), "https://x/mcp");
+    }
+
+    #[test]
+    fn rejects_credentials_with_line_breaks_without_printing_them() {
+        let auth = [("X-Key".to_string(), "se\ncret".to_string())];
+        let error = insert_auth_headers(&mut HeaderMap::new(), &auth).unwrap_err();
+        assert!(error.to_string().contains("X-Key"));
+        assert!(!format!("{error:?}").contains("cret\""));
+    }
 }

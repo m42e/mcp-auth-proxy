@@ -6,8 +6,11 @@ mod mcp_protocol;
 mod proxy;
 mod settings;
 mod storage;
-mod tool_cache;
+#[cfg(test)]
+mod test_util;
+mod upstream_status;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -15,7 +18,9 @@ use clap::Parser;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
-use crate::config::{Config, TransportType};
+use crate::config::{AuthMethod, Config, UpstreamConfig};
+use crate::credential::CredentialProvider;
+use crate::proxy::{AllowedHosts, AppState, UpstreamState};
 
 #[derive(Parser)]
 #[command(name = "mcp-auth-proxy")]
@@ -26,7 +31,8 @@ struct Cli {
     #[arg(short, long, default_value = "config.toml")]
     config: String,
 
-    /// Validate config and credential provider connectivity, then exit
+    /// Check the config, every credential and the connection to every upstream, then exit.
+    /// The exit code is 1 if anything failed
     #[arg(long)]
     validate: bool,
 }
@@ -45,192 +51,120 @@ async fn main() -> Result<()> {
     // Load config
     let config_str = std::fs::read_to_string(&cli.config)
         .with_context(|| format!("failed to read config file: {}", cli.config))?;
+    let config: Config = toml::from_str(&config_str)
+        .with_context(|| format!("failed to parse config file: {}", cli.config))?;
+    config
+        .validate()
+        .with_context(|| format!("invalid config file: {}", cli.config))?;
 
-    let config: Config =
-        toml::from_str(&config_str).with_context(|| "failed to parse config file")?;
-
-    config.validate()?;
-
-    info!(
-        upstreams = config.upstreams.len(),
-        "loaded configuration"
-    );
+    info!(upstreams = config.upstreams.len(), "loaded configuration");
 
     // Create credential provider
-    let credential_provider: Arc<dyn credential::CredentialProvider> =
+    let credential_provider: Arc<dyn CredentialProvider> =
         Arc::from(credential::create_provider(&config.credential_provider)?);
 
     // Create token storage
     let token_storage: Arc<dyn storage::TokenStorage> =
         Arc::from(storage::create_storage(&config.token_storage)?);
 
-    // Validate mode — test connectivity and exit
-    if cli.validate {
-        info!("validation mode — testing credential provider");
-        for upstream in &config.upstreams {
-            if let Some(ref cred_ref) = upstream.auth.credential_ref {
-                match credential_provider.resolve(cred_ref).await {
-                    Ok(_) => info!(upstream = %upstream.name, "credential resolution OK"),
-                    Err(e) => error!(upstream = %upstream.name, error = %e, "credential resolution FAILED"),
-                }
-            }
-            if let Some(secret_ref) = upstream
-                .auth
-                .oauth
-                .as_ref()
-                .and_then(|oauth| oauth.client_secret_ref.as_deref())
-            {
-                match credential_provider.resolve(secret_ref).await {
-                    Ok(_) => info!(upstream = %upstream.name, "OAuth client-secret resolution OK"),
-                    Err(e) => error!(upstream = %upstream.name, error = %e, "OAuth client-secret resolution FAILED"),
-                }
-            }
-        }
-        info!("validation complete");
-        return Ok(());
-    }
+    // Data saved by the settings UI lives next to the config file
+    let data_dir = std::path::Path::new(&cli.config)
+        .parent()
+        .unwrap_or(std::path::Path::new("."))
+        .join("data");
+    let profile_store = settings::ProfileStore::load(data_dir.join("profiles.json"))?;
+    let mcp_server_store = settings::McpServerStore::load(data_dir.join("servers.json"))?;
 
     // Build upstream states
-    let mut upstreams = Vec::new();
+    let mut upstreams = HashMap::new();
     for upstream_config in &config.upstreams {
-        let upstream_route_name = upstream_config.path_prefix.trim_start_matches('/').to_string();
-        let auth_strategy = auth::create_auth_strategy(
-            &upstream_config.auth,
-            &upstream_config.name,
-            upstream_config.url.as_deref(),
+        let upstream = UpstreamState::from_config(
+            upstream_config,
             credential_provider.clone(),
             token_storage.clone(),
-        )?;
-
-        let http = match upstream_config.transport {
-            TransportType::Http => {
-                let url = upstream_config.url.as_ref().unwrap();
-                Some(proxy::http_upstream::HttpUpstream::new(
-                    upstream_route_name.clone(),
-                    url.clone(),
-                    upstream_config.log_mcp_traffic,
-                )?)
-            }
-            TransportType::Stdio => None,
-        };
-
-        let stdio = match upstream_config.transport {
-            TransportType::Stdio => {
-                let command = upstream_config.command.as_ref().unwrap().clone();
-                Some(proxy::stdio_upstream::StdioUpstream::new(
-                    upstream_route_name.clone(),
-                    command,
-                    upstream_config.args.clone(),
-                    upstream_config.env.clone(),
-                    upstream_config.log_mcp_traffic,
-                ))
-            }
-            TransportType::Http => None,
-        };
-
-        upstreams.push(Arc::new(proxy::UpstreamState {
-            name: upstream_route_name,
-            transport: upstream_config.transport.clone(),
-            auth: auth_strategy,
-            http,
-            stdio,
-            from_config: true,
-            auth_header: upstream_config.auth.header.clone(),
-            credential_ref: upstream_config.auth.credential_ref.clone(),
-            log_mcp_traffic: upstream_config.log_mcp_traffic,
-        }));
+        )
+        .with_context(|| format!("upstream '{}'", upstream_config.name))?;
+        if let Some(warning) = &upstream.warning {
+            warn!(upstream = %upstream.name, "{warning}");
+        }
+        upstreams.insert(upstream.name.clone(), Arc::new(upstream));
     }
 
-    // Create tool cache and profile store
-    let tool_cache = tool_cache::ToolCache::new();
-
-    // Derive data directory from config file location
-    let config_dir = std::path::Path::new(&cli.config)
-        .parent()
-        .unwrap_or(std::path::Path::new("."));
-    let data_dir = config_dir.join("data");
-    let profile_store = settings::ProfileStore::new(data_dir.join("profiles.json"));
-    let mcp_server_store = settings::McpServerStore::new(data_dir.join("servers.json"));
-
-    // Re-register persisted dynamic MCP servers as upstreams
+    // Add the servers created in the settings UI
+    let mut broken_servers = 0;
     for server in mcp_server_store.list().await {
-        let auth_config = config::AuthConfig {
-            method: config::AuthMethod::Static,
-            header: server.auth_header.clone(),
-            prefix: server.auth_prefix.clone(),
-            credential_ref: Some(server.credential_ref.clone()),
-            oauth: None,
-            extra_headers: server.extra_headers.clone(),
-        };
-        match auth::create_auth_strategy(
-            &auth_config,
-            &server.name,
-            None,
+        if upstreams.contains_key(&server.name) {
+            warn!(
+                server = %server.name,
+                "ignoring the server saved in the settings UI: the config file defines one with the same name"
+            );
+            continue;
+        }
+        match UpstreamState::from_server(
+            &server,
             credential_provider.clone(),
             token_storage.clone(),
         ) {
-            Ok(auth_strategy) => {
-                match proxy::http_upstream::HttpUpstream::new(
-                    server.name.clone(),
-                    server.url.clone(),
-                    server.log_mcp_traffic,
-                ) {
-                    Ok(http) => {
-                        upstreams.push(Arc::new(proxy::UpstreamState {
-                            name: server.name.clone(),
-                            transport: TransportType::Http,
-                            auth: auth_strategy,
-                            http: Some(http),
-                            stdio: None,
-                            from_config: false,
-                            auth_header: server.auth_header.clone(),
-                            credential_ref: Some(server.credential_ref.clone()),
-                            log_mcp_traffic: server.log_mcp_traffic,
-                        }));
-                        info!(server = %server.name, "restored persisted MCP server");
-                    }
-                    Err(e) => {
-                        error!(server = %server.name, error = %e, "failed to restore persisted MCP server");
-                    }
-                }
+            Ok(upstream) => {
+                info!(server = %server.name, "restored persisted MCP server");
+                upstreams.insert(server.name.clone(), Arc::new(upstream));
             }
             Err(e) => {
-                error!(server = %server.name, error = %e, "failed to create auth for persisted MCP server");
+                broken_servers += 1;
+                error!(server = %server.name, error = %format!("{e:#}"), "failed to restore persisted MCP server");
             }
         }
     }
+    for profile in profile_store.list().await {
+        if upstreams.contains_key(&profile.name) {
+            warn!(
+                name = %profile.name,
+                "a profile and an MCP server share this name; the server is unreachable until one is renamed"
+            );
+        }
+    }
 
-    // Clone upstreams for background cache refresh
-    let upstreams_for_cache: Vec<Arc<proxy::UpstreamState>> =
-        upstreams.iter().cloned().collect();
-    let tool_cache_bg = tool_cache.clone();
-
-    // Build router
-    let app = proxy::build_router(
-        upstreams,
-        tool_cache,
-        profile_store,
-        mcp_server_store,
-        credential_provider,
-        token_storage,
-    );
+    if cli.validate {
+        let failed = broken_servers
+            + validate_upstreams(&config.upstreams, &upstreams, &*credential_provider).await;
+        if failed > 0 {
+            anyhow::bail!("validation failed for {failed} upstream(s), see above");
+        }
+        info!("validation successful");
+        return Ok(());
+    }
 
     // Start server
-    let addr = format!("{}:{}", config.server.host, config.server.port);
+    let host = &config.server.host;
+    let addr = format!("{}:{}", host, config.server.port);
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .with_context(|| format!("failed to bind to {}", addr))?;
+    if !proxy::is_loopback(host) {
+        warn!(
+            addr = %addr,
+            "listening on a non-local address: everyone who can reach it can use all configured credentials"
+        );
+    }
 
-    info!(addr = %addr, "mcp-auth-proxy listening");
+    // List tools in the background, independently, so one slow upstream does not hold up others
+    for upstream in upstreams.values() {
+        proxy::spawn_refresh(upstream.clone());
+    }
 
-    // Refresh tool cache in the background at startup
-    tokio::spawn(async move {
-        for upstream in &upstreams_for_cache {
-            if let Err(e) = tool_cache_bg.refresh_upstream(upstream).await {
-                warn!(upstream = %upstream.name, error = %e, "failed to cache tools at startup");
-            }
-        }
-    });
+    let app = proxy::build_router(
+        Arc::new(AppState {
+            upstreams: upstreams.into(),
+            profile_store,
+            mcp_server_store,
+            credential_provider,
+            token_storage,
+            settings_lock: Default::default(),
+        }),
+        AllowedHosts::new(host, &config.server.allowed_hosts),
+    );
+
+    info!(addr = %addr, "mcp-auth-proxy listening — settings and status at http://{addr}/settings");
 
     axum::serve(listener, app)
         .await
@@ -239,3 +173,57 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Check every upstream and return how many failed.
+async fn validate_upstreams(
+    configs: &[UpstreamConfig],
+    upstreams: &HashMap<String, Arc<UpstreamState>>,
+    credential_provider: &dyn CredentialProvider,
+) -> usize {
+    let checks = upstreams.values().map(|upstream| async move {
+        let oauth_config = configs.iter().find(|config| {
+            config.route_name() == upstream.name && config.auth.method == AuthMethod::OAuth
+        });
+        let result = match oauth_config {
+            // Connecting would open a browser, so only check what can be checked without one.
+            Some(config) => validate_oauth_secrets(config, credential_provider).await,
+            None => upstream
+                .refresh_tools()
+                .await
+                .map(|tools| format!("connected, {} tools", tools.len())),
+        };
+        (upstream, result)
+    });
+    let mut results = futures_util::future::join_all(checks).await;
+    results.sort_by(|(a, _), (b, _)| a.name.cmp(&b.name));
+
+    let mut failed = 0;
+    for (upstream, result) in results {
+        match result {
+            Ok(detail) => info!(upstream = %upstream.name, "OK: {detail}"),
+            Err(e) => {
+                failed += 1;
+                error!(upstream = %upstream.name, "FAILED: {e:#}");
+            }
+        }
+    }
+    failed
+}
+
+async fn validate_oauth_secrets(
+    config: &UpstreamConfig,
+    credential_provider: &dyn CredentialProvider,
+) -> Result<String> {
+    let client_secret = config
+        .auth
+        .oauth
+        .iter()
+        .filter_map(|oauth| oauth.client_secret_ref.as_ref());
+    let extra_headers = config.auth.extra_headers.iter().map(|h| &h.credential_ref);
+    for reference in client_secret.chain(extra_headers) {
+        credential_provider
+            .resolve(reference)
+            .await
+            .with_context(|| format!("could not get the credential '{reference}'"))?;
+    }
+    Ok("credentials found; the OAuth login itself is not tested by --validate".to_string())
+}

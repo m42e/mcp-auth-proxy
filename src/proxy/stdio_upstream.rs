@@ -1,26 +1,34 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use axum::{
     body::Body,
-    extract::Request,
     response::{IntoResponse, Response},
 };
 use bytes::Bytes;
-use http::StatusCode;
+use http::{Method, StatusCode};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, RwLock};
 use tracing::{debug, error, info, warn};
 
+use super::http_upstream::{append_tool_page, ProxyRequest};
+use super::rpc_error;
+use crate::auth::AuthStrategy;
 use crate::mcp_logging;
 use crate::mcp_protocol::{
     latest_legacy_version, modern_request, supported_versions, LATEST_LEGACY_PROTOCOL_VERSION,
     MODERN_PROTOCOL_VERSION,
 };
+
+/// How many of the child's last stderr lines to keep for error messages.
+const STDERR_LINES: usize = 5;
+/// Upper bound on tools/list pages, in case a server never stops returning cursors.
+const MAX_TOOL_PAGES: usize = 100;
 
 /// Stdio upstream transport — bridges HTTP to a child process speaking JSON-RPC over stdio.
 pub struct StdioUpstream {
@@ -28,7 +36,10 @@ pub struct StdioUpstream {
     command: String,
     args: Vec<String>,
     env: HashMap<String, String>,
+    /// Supplies extra (name, value) environment variables holding credentials.
+    credential_env: Option<Arc<dyn AuthStrategy>>,
     log_mcp_traffic: bool,
+    request_timeout: Duration,
     process: Arc<Mutex<Option<ManagedProcess>>>,
     next_request_id: AtomicU64,
 }
@@ -37,7 +48,32 @@ struct ManagedProcess {
     child: Child,
     stdin: tokio::io::BufWriter<tokio::process::ChildStdin>,
     pending: Arc<RwLock<HashMap<Value, PendingRequest>>>,
-    _reader_handle: tokio::task::JoinHandle<()>,
+    output: Arc<ChildOutput>,
+}
+
+/// What the reader tasks know about a child process.
+#[derive(Default)]
+struct ChildOutput {
+    /// stdout has ended, so no response can arrive any more. Changed only while `pending` is
+    /// locked for writing.
+    closed: AtomicBool,
+    stderr: StdMutex<VecDeque<String>>,
+}
+
+impl ChildOutput {
+    /// Why a request was dropped without a response.
+    fn dropped_request_error(&self, command: &str) -> anyhow::Error {
+        if !self.closed.load(Ordering::Acquire) {
+            return anyhow::anyhow!("the request was cancelled");
+        }
+        let stderr = self.stderr.lock().unwrap();
+        if stderr.is_empty() {
+            anyhow::anyhow!("the process '{command}' exited without answering")
+        } else {
+            let lines = stderr.iter().cloned().collect::<Vec<_>>().join("\n");
+            anyhow::anyhow!("the process '{command}' exited without answering; its last output was:\n{lines}")
+        }
+    }
 }
 
 struct PendingRequest {
@@ -47,9 +83,12 @@ struct PendingRequest {
     source_progress_token: Option<Value>,
 }
 
+/// Withdraws a request from the child if nobody is waiting for the response any more.
 struct StdioCancelGuard {
     process: Arc<Mutex<Option<ManagedProcess>>>,
     request_id: Value,
+    /// MCP does not allow cancelling `initialize`.
+    notify_child: bool,
     completed: Arc<AtomicBool>,
 }
 
@@ -61,12 +100,13 @@ impl Drop for StdioCancelGuard {
 
         let process = self.process.clone();
         let request_id = self.request_id.clone();
+        let notify_child = self.notify_child;
         let cancel = serde_json::json!({
             "jsonrpc": "2.0",
             "method": "notifications/cancelled",
             "params": {
                 "requestId": request_id.clone(),
-                "reason": "HTTP response stream closed",
+                "reason": "the client disconnected or the request timed out",
             }
         });
 
@@ -74,14 +114,57 @@ impl Drop for StdioCancelGuard {
             runtime.spawn(async move {
                 let mut process = process.lock().await;
                 if let Some(managed) = process.as_mut() {
-                    let _ = managed.pending.write().await.remove(&request_id);
-                    if let Ok(bytes) = serde_json::to_vec(&cancel) {
-                        let _ = managed.stdin.write_all(&bytes).await;
-                        let _ = managed.stdin.write_all(b"\n").await;
-                        let _ = managed.stdin.flush().await;
+                    let was_pending = managed.pending.write().await.remove(&request_id).is_some();
+                    if was_pending && notify_child {
+                        let _ = managed.write_message(&cancel).await;
                     }
                 }
             });
+        }
+    }
+}
+
+impl ManagedProcess {
+    async fn write_message(&mut self, message: &Value) -> Result<()> {
+        let mut bytes = serde_json::to_vec(message).context("failed to serialize message")?;
+        bytes.push(b'\n');
+        let written = async {
+            self.stdin.write_all(&bytes).await?;
+            self.stdin.flush().await
+        };
+        written
+            .await
+            .context("failed to write to the process's stdin")
+    }
+
+    /// Register a request that expects a response. Fails if the child can no longer answer.
+    async fn register(&self, id: Value, request: PendingRequest) -> bool {
+        let mut pending = self.pending.write().await;
+        if self.output.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        pending.insert(id, request);
+        true
+    }
+}
+
+/// The proxy offers no client features, so it answers the child's own requests itself.
+async fn answer_child_request(process: Weak<Mutex<Option<ManagedProcess>>>, request: Value) {
+    let method = request.get("method").and_then(Value::as_str);
+    let id = request.get("id").cloned().unwrap_or_default();
+    let reply = if method == Some("ping") {
+        serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} })
+    } else {
+        warn!(method, "stdio upstream sent a request the proxy does not support");
+        rpc_error(
+            id,
+            -32601,
+            "mcp-auth-proxy does not support requests from server to client",
+        )
+    };
+    if let Some(process) = process.upgrade() {
+        if let Some(managed) = process.lock().await.as_mut() {
+            let _ = managed.write_message(&reply).await;
         }
     }
 }
@@ -92,14 +175,18 @@ impl StdioUpstream {
         command: String,
         args: Vec<String>,
         env: HashMap<String, String>,
+        credential_env: Option<Arc<dyn AuthStrategy>>,
         log_mcp_traffic: bool,
+        request_timeout: Duration,
     ) -> Self {
         Self {
             upstream_name,
             command,
             args,
             env,
+            credential_env,
             log_mcp_traffic,
+            request_timeout,
             process: Arc::new(Mutex::new(None)),
             next_request_id: AtomicU64::new(1),
         }
@@ -121,6 +208,10 @@ impl StdioUpstream {
                         warn!(status = %status, "stdio child process exited — restarting");
                         *proc_guard = None;
                     }
+                    Ok(None) if managed.output.closed.load(Ordering::Acquire) => {
+                        warn!("stdio child process closed its output — restarting");
+                        *proc_guard = None;
+                    }
                     Ok(None) => return Ok(()), // Still running
                     Err(e) => {
                         warn!(error = %e, "failed to check child process status — restarting");
@@ -130,22 +221,25 @@ impl StdioUpstream {
             }
         }
 
-        info!(command = %self.command, "spawning stdio upstream process");
+        let credentials = match &self.credential_env {
+            Some(auth) => auth.get_auth_headers().await?,
+            None => Vec::new(),
+        };
+
+        info!(upstream = %self.upstream_name, command = %self.command, "spawning stdio upstream process");
 
         let mut cmd = Command::new(&self.command);
         cmd.args(&self.args);
         cmd.envs(&self.env);
         cmd.stdin(std::process::Stdio::piped());
         cmd.stdout(std::process::Stdio::piped());
-        cmd.stderr(std::process::Stdio::inherit());
+        cmd.envs(credentials);
+        cmd.stderr(std::process::Stdio::piped());
+        cmd.kill_on_drop(true);
 
-        let mut child = cmd.spawn().with_context(|| {
-            format!(
-                "failed to spawn stdio upstream: {} {}",
-                self.command,
-                self.args.join(" ")
-            )
-        })?;
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("failed to start '{}'", self.command))?;
 
         let stdin = child
             .stdin
@@ -156,6 +250,32 @@ impl StdioUpstream {
             .take()
             .ok_or_else(|| anyhow::anyhow!("failed to capture child stdout"))?;
 
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("failed to capture child stderr"))?;
+
+        let output = Arc::new(ChildOutput::default());
+        let output_clone = output.clone();
+        let upstream_name = self.upstream_name.clone();
+        let stderr_task = tokio::spawn(async move {
+            let mut reader = BufReader::new(stderr);
+            let mut line = Vec::new();
+            while matches!(reader.read_until(b'\n', &mut line).await, Ok(n) if n > 0) {
+                let text = String::from_utf8_lossy(&line).trim_end().to_string();
+                line.clear();
+                if text.is_empty() {
+                    continue;
+                }
+                info!(upstream = %upstream_name, "stderr: {text}");
+                let mut lines = output_clone.stderr.lock().unwrap();
+                if lines.len() == STDERR_LINES {
+                    lines.pop_front();
+                }
+                lines.push_back(text);
+            }
+        });
+
         let stdin = tokio::io::BufWriter::new(stdin);
         let pending: Arc<RwLock<HashMap<Value, PendingRequest>>> =
             Arc::new(RwLock::new(HashMap::new()));
@@ -164,7 +284,9 @@ impl StdioUpstream {
         let pending_clone = pending.clone();
         let upstream_name = self.upstream_name.clone();
         let log_mcp_traffic = self.log_mcp_traffic;
-        let reader_handle = tokio::spawn(async move {
+        let output_clone = output.clone();
+        let process = Arc::downgrade(&self.process);
+        tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
             let mut line = String::new();
 
@@ -191,7 +313,12 @@ impl StdioUpstream {
                                         trimmed.as_bytes(),
                                     );
                                 }
-                                if let Some(id) = msg.get("id") {
+                                if msg.get("id").is_some() && msg.get("method").is_some() {
+                                    // A request from the child, whose ids are unrelated to ours.
+                                    // Answered in a task: the child may not read its input until
+                                    // this loop has drained its output.
+                                    tokio::spawn(answer_child_request(process.clone(), msg));
+                                } else if let Some(id) = msg.get("id") {
                                     let mut pending = pending_clone.write().await;
                                     if let Some(request) = pending.remove(id) {
                                         let mut response = msg;
@@ -201,6 +328,7 @@ impl StdioUpstream {
                                         debug!(id = %id, "received response for unknown request id");
                                     }
                                 } else {
+                                    let pending = pending_clone.read().await;
                                     let subscription_id = msg
                                         .pointer(
                                             "/params/_meta/io.modelcontextprotocol~1subscriptionId",
@@ -276,49 +404,67 @@ impl StdioUpstream {
                 }
             }
 
+            // The reason for an exit is usually on stderr; give it a moment to arrive.
+            let _ = tokio::time::timeout(Duration::from_millis(500), stderr_task).await;
             // Wake in-flight HTTP requests if the subprocess exits or its stdout closes.
-            pending_clone.write().await.clear();
+            let mut pending = pending_clone.write().await;
+            output_clone.closed.store(true, Ordering::Release);
+            pending.clear();
         });
 
         *proc_guard = Some(ManagedProcess {
             child,
             stdin,
             pending,
-            _reader_handle: reader_handle,
+            output,
         });
 
         Ok(())
     }
 
-    pub async fn forward(
-        &self,
-        request: Request<Body>,
-        _auth_headers: &[(String, String)],
-    ) -> Result<Response> {
-        self.ensure_process().await?;
+    pub async fn forward(&self, request: ProxyRequest) -> Result<Response> {
+        // Stateless bridge: no listening stream (GET) and no session to end (DELETE).
+        if request.method != Method::POST {
+            return Ok((
+                StatusCode::METHOD_NOT_ALLOWED,
+                [(http::header::ALLOW, "POST")],
+                "this server only accepts POST requests",
+            )
+                .into_response());
+        }
 
-        let (parts, body) = request.into_parts();
-        let accept_sse = parts
+        let accept_sse = request
             .headers
             .get(http::header::ACCEPT)
             .and_then(|value| value.to_str().ok())
             .map(|value| value.contains("text/event-stream"))
             .unwrap_or(false);
 
-        let body_bytes = axum::body::to_bytes(body, usize::MAX)
-            .await
-            .context("failed to read request body")?;
-
-        if body_bytes.is_empty() {
-            return Ok((StatusCode::BAD_REQUEST, "empty request body").into_response());
+        let bad_request = |code, message: &str| {
+            let body = rpc_error(Value::Null, code, message);
+            Ok((StatusCode::BAD_REQUEST, axum::Json(body)).into_response())
+        };
+        let mut msg: Value = match serde_json::from_slice(&request.body) {
+            Ok(msg) => msg,
+            Err(e) => return bad_request(-32700, &format!("request body is not valid JSON: {e}")),
+        };
+        if msg.is_array() {
+            return bad_request(-32600, "JSON-RPC batches are not supported by stdio servers");
         }
-
-        let mut msg: Value =
-            serde_json::from_slice(&body_bytes).context("request body is not valid JSON")?;
+        if !msg.is_object() {
+            return bad_request(-32600, "request body is not a JSON-RPC message");
+        }
 
         if self.log_mcp_traffic {
-            mcp_logging::log_request(&self.upstream_name, "stdio", &body_bytes);
+            mcp_logging::log_request(&self.upstream_name, "stdio", &request.body);
         }
+
+        if msg.get("method").is_none() {
+            // A response to a request from the server; the proxy has already answered those.
+            return Ok(StatusCode::ACCEPTED.into_response());
+        }
+
+        self.ensure_process().await?;
 
         let is_notification = msg.get("id").is_none();
         let request_id = msg.get("id").cloned();
@@ -343,12 +489,13 @@ impl StdioUpstream {
         let managed = proc_guard
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("stdio process not available"))?;
+        let output = managed.output.clone();
 
         if let Some(cancelled_id) = cancelled_request_id {
             let mut pending = managed.pending.write().await;
             if let Some(upstream_id) = pending
                 .iter()
-                .find(|(_, request)| &request.source_id == &cancelled_id)
+                .find(|(_, request)| request.source_id == cancelled_id)
                 .map(|(upstream_id, _)| upstream_id.clone())
             {
                 let _ = pending.remove(&upstream_id);
@@ -364,37 +511,28 @@ impl StdioUpstream {
             if source_progress_token.is_some() {
                 msg["params"]["_meta"]["progressToken"] = upstream_id.clone();
             }
-            managed.pending.write().await.insert(
-                upstream_id.clone(),
-                PendingRequest {
-                    sender: tx,
-                    source_id: source_id.clone(),
-                    progress_token: source_progress_token.as_ref().map(|_| upstream_id.clone()),
-                    source_progress_token,
-                },
-            );
+            let request = PendingRequest {
+                sender: tx,
+                source_id: source_id.clone(),
+                progress_token: source_progress_token.as_ref().map(|_| upstream_id.clone()),
+                source_progress_token,
+            };
+            if !managed.register(upstream_id.clone(), request).await {
+                return Err(output.dropped_request_error(&self.command));
+            }
             Some(rx)
         } else {
             None
         };
+        let completed = Arc::new(AtomicBool::new(false));
+        let cancel_guard = upstream_request_id.map(|request_id| StdioCancelGuard {
+            process: self.process.clone(),
+            request_id,
+            notify_child: msg["method"] != "initialize",
+            completed: completed.clone(),
+        });
 
-        // Write message to stdin
-        let msg_bytes = serde_json::to_vec(&msg).context("failed to serialize message")?;
-        managed
-            .stdin
-            .write_all(&msg_bytes)
-            .await
-            .context("failed to write to stdio upstream stdin")?;
-        managed
-            .stdin
-            .write_all(b"\n")
-            .await
-            .context("failed to write newline to stdio upstream stdin")?;
-        managed
-            .stdin
-            .flush()
-            .await
-            .context("failed to flush stdio upstream stdin")?;
+        managed.write_message(&msg).await?;
 
         drop(proc_guard); // Release lock while waiting for response
 
@@ -408,19 +546,11 @@ impl StdioUpstream {
 
         let mut rx = rx.unwrap();
         let source_request_id = request_id.unwrap();
-        let upstream_request_id = upstream_request_id.unwrap();
 
         if stream_response {
-            let completed = Arc::new(AtomicBool::new(false));
-            let cancel_guard = StdioCancelGuard {
-                process: self.process.clone(),
-                request_id: upstream_request_id,
-                completed: completed.clone(),
-            };
-
             // Surface immediate protocol errors with their required HTTP status before opening SSE.
             let first_message =
-                match tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv()).await {
+                match tokio::time::timeout(Duration::from_secs(1), rx.recv()).await {
                     Ok(Some(message)) if message.get("id") == Some(&source_request_id) => {
                         completed.store(true, Ordering::Release);
                         let status = streamable_http_status(&msg, &message);
@@ -434,11 +564,11 @@ impl StdioUpstream {
                             .into_response());
                     }
                     Ok(Some(message)) => Some(message),
-                    Ok(None) => anyhow::bail!("stdio reader task dropped"),
+                    Ok(None) => return Err(output.dropped_request_error(&self.command)),
                     Err(_) => None,
                 };
 
-            let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(15));
+            let mut keepalive = tokio::time::interval(Duration::from_secs(15));
             keepalive.tick().await;
             let stream = futures_util::stream::unfold(
                 (
@@ -525,19 +655,21 @@ impl StdioUpstream {
                 .into_response());
         }
 
-        let response_msg = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let response_msg = tokio::time::timeout(self.request_timeout, async {
             loop {
                 let message = rx
                     .recv()
                     .await
-                    .ok_or_else(|| anyhow::anyhow!("stdio reader task dropped"))?;
+                    .ok_or_else(|| output.dropped_request_error(&self.command))?;
                 if message.get("id") == Some(&source_request_id) {
                     return Ok::<Value, anyhow::Error>(message);
                 }
             }
         })
         .await
-        .context("timeout waiting for stdio upstream response")??;
+        .map_err(|_| anyhow::anyhow!("no response within {}s", self.request_timeout.as_secs()))??;
+        completed.store(true, Ordering::Release);
+        drop(cancel_guard);
 
         let response_body =
             serde_json::to_vec(&response_msg).context("failed to serialize response")?;
@@ -596,14 +728,14 @@ impl Drop for StdioUpstream {
 impl StdioUpstream {
     /// Send a JSON-RPC message and wait for the response.
     pub async fn send_jsonrpc(&self, msg: &Value) -> Result<Value> {
-        self.send_jsonrpc_with_timeout(msg, std::time::Duration::from_secs(30))
+        self.send_jsonrpc_with_timeout(msg, Duration::from_secs(30))
             .await
     }
 
     async fn send_jsonrpc_with_timeout(
         &self,
         msg: &Value,
-        timeout: std::time::Duration,
+        timeout: Duration,
     ) -> Result<Value> {
         self.ensure_process().await?;
 
@@ -616,6 +748,7 @@ impl StdioUpstream {
             .and_then(Value::as_str)
             .unwrap_or_default();
         let cancellable = !matches!(method, "initialize" | "server/discover");
+        let method = method.to_string();
         let upstream_request_id = self.next_request_id();
         let source_progress_token = msg.pointer("/params/_meta/progressToken").cloned();
         let mut outgoing = msg.clone();
@@ -629,35 +762,22 @@ impl StdioUpstream {
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("stdio process not available"))?;
 
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        managed.pending.write().await.insert(
-            upstream_request_id.clone(),
-            PendingRequest {
-                sender: tx,
-                source_id: source_request_id.clone(),
-                progress_token: source_progress_token
-                    .as_ref()
-                    .map(|_| upstream_request_id.clone()),
-                source_progress_token,
-            },
-        );
+        let output = managed.output.clone();
 
-        let msg_bytes = serde_json::to_vec(&outgoing).context("failed to serialize message")?;
-        managed
-            .stdin
-            .write_all(&msg_bytes)
-            .await
-            .context("failed to write to stdin")?;
-        managed
-            .stdin
-            .write_all(b"\n")
-            .await
-            .context("failed to write newline")?;
-        managed
-            .stdin
-            .flush()
-            .await
-            .context("failed to flush stdin")?;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let request = PendingRequest {
+            sender: tx,
+            source_id: source_request_id.clone(),
+            progress_token: source_progress_token
+                .as_ref()
+                .map(|_| upstream_request_id.clone()),
+            source_progress_token,
+        };
+        if !managed.register(upstream_request_id.clone(), request).await {
+            return Err(output.dropped_request_error(&self.command));
+        }
+
+        managed.write_message(&outgoing).await?;
 
         drop(proc_guard);
 
@@ -666,7 +786,7 @@ impl StdioUpstream {
                 let response = rx
                     .recv()
                     .await
-                    .ok_or_else(|| anyhow::anyhow!("reader task dropped"))?;
+                    .ok_or_else(|| output.dropped_request_error(&self.command))?;
                 if response.get("id") == Some(&source_request_id) {
                     return Ok::<Value, anyhow::Error>(response);
                 }
@@ -687,14 +807,10 @@ impl StdioUpstream {
                             "method": "notifications/cancelled",
                             "params": { "requestId": upstream_request_id }
                         });
-                        if let Ok(bytes) = serde_json::to_vec(&cancel) {
-                            let _ = managed.stdin.write_all(&bytes).await;
-                            let _ = managed.stdin.write_all(b"\n").await;
-                            let _ = managed.stdin.flush().await;
-                        }
+                        let _ = managed.write_message(&cancel).await;
                     }
                 }
-                anyhow::bail!("timeout waiting for response")
+                anyhow::bail!("no response to '{method}' within {}s", timeout.as_secs())
             }
         };
 
@@ -710,7 +826,9 @@ impl StdioUpstream {
             self.command.clone(),
             self.args.clone(),
             self.env.clone(),
+            self.credential_env.clone(),
             self.log_mcp_traffic,
+            self.request_timeout,
         );
         discovery_process.fetch_tools_on_process().await
     }
@@ -727,12 +845,12 @@ impl StdioUpstream {
             mcp_logging::log_request(&self.upstream_name, "stdio", &payload);
         }
         let discovery = match self
-            .send_jsonrpc_with_timeout(&discover, std::time::Duration::from_secs(3))
+            .send_jsonrpc_with_timeout(&discover, Duration::from_secs(3))
             .await
         {
             Ok(response) => Some(response),
             Err(error) => {
-                warn!(error = %error, "modern MCP discovery failed; trying legacy initialization");
+                warn!(upstream = %self.upstream_name, error = %format!("{error:#}"), "modern MCP discovery failed; trying legacy initialization");
                 None
             }
         };
@@ -786,25 +904,28 @@ impl StdioUpstream {
     async fn fetch_modern_tools(&self, version: &str) -> Result<Vec<Value>> {
         let tools_request =
             modern_request("tools/list", serde_json::json!("tools-1000002"), version);
-        if self.log_mcp_traffic {
-            let payload = serde_json::to_vec(&tools_request)
-                .context("failed to serialize modern tools/list request")?;
-            mcp_logging::log_request(&self.upstream_name, "stdio", &payload);
-        }
+        self.fetch_tool_pages(tools_request).await
+    }
 
-        let response = self.send_jsonrpc(&tools_request).await?;
-        if response.get("error").is_some() {
-            anyhow::bail!(
-                "modern tools/list failed: {}",
-                response.get("error").unwrap()
-            );
+    /// Send a tools/list request and follow its cursors until the list is complete.
+    async fn fetch_tool_pages(&self, mut request: Value) -> Result<Vec<Value>> {
+        let mut tools = Vec::new();
+        for _ in 0..MAX_TOOL_PAGES {
+            if self.log_mcp_traffic {
+                let payload = serde_json::to_vec(&request)
+                    .context("failed to serialize tools/list request")?;
+                mcp_logging::log_request(&self.upstream_name, "stdio", &payload);
+            }
+            let response = self.send_jsonrpc(&request).await?;
+            if let Some(error) = response.get("error") {
+                anyhow::bail!("tools/list failed: {error}");
+            }
+            match append_tool_page(&mut tools, &response) {
+                Some(cursor) => request["params"]["cursor"] = cursor,
+                None => return Ok(tools),
+            }
         }
-
-        Ok(response
-            .pointer("/result/tools")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default())
+        anyhow::bail!("tools/list did not finish after {MAX_TOOL_PAGES} pages")
     }
 
     async fn fetch_legacy_tools(&self, version: &str) -> Result<Vec<Value>> {
@@ -851,10 +972,7 @@ impl StdioUpstream {
                     .context("failed to serialize initialized notification")?;
                 mcp_logging::log_request(&self.upstream_name, "stdio", &payload);
             }
-            let notif_bytes = serde_json::to_vec(&notif)?;
-            managed.stdin.write_all(&notif_bytes).await?;
-            managed.stdin.write_all(b"\n").await?;
-            managed.stdin.flush().await?;
+            managed.write_message(&notif).await?;
         }
 
         if self.log_mcp_traffic {
@@ -865,27 +983,9 @@ impl StdioUpstream {
         let tools_msg = serde_json::json!({
             "jsonrpc": "2.0",
             "method": "tools/list",
-            "id": 1000002
+            "id": 1000002,
+            "params": {}
         });
-
-        if self.log_mcp_traffic {
-            let payload =
-                serde_json::to_vec(&tools_msg).context("failed to serialize tools/list request")?;
-            mcp_logging::log_request(&self.upstream_name, "stdio", &payload);
-        }
-
-        let tools_resp = self.send_jsonrpc(&tools_msg).await?;
-        if tools_resp.get("error").is_some() {
-            anyhow::bail!("tools/list failed: {}", tools_resp.get("error").unwrap());
-        }
-
-        let tools = tools_resp
-            .get("result")
-            .and_then(|r| r.get("tools"))
-            .and_then(|t| t.as_array())
-            .cloned()
-            .unwrap_or_default();
-
-        Ok(tools)
+        self.fetch_tool_pages(tools_msg).await
     }
 }

@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use tokio::process::Command;
 use tracing::{debug, warn};
 
-use super::CredentialProvider;
+use super::{run_cli, CredentialProvider};
 
 /// 1Password credential provider using the `op` CLI.
 ///
@@ -12,11 +12,16 @@ use super::CredentialProvider;
 /// - Interactive `op` CLI with biometric unlock
 ///
 /// References use the `op://` format: `op://vault/item/field`
-pub struct OnePasswordProvider;
+pub struct OnePasswordProvider {
+    /// One `op` call at a time, so unlocking once answers every waiting request.
+    cli: tokio::sync::Mutex<()>,
+}
 
 impl OnePasswordProvider {
     pub fn new() -> Self {
-        Self
+        Self {
+            cli: Default::default(),
+        }
     }
 }
 
@@ -32,11 +37,12 @@ impl CredentialProvider for OnePasswordProvider {
 
         debug!(reference, "resolving 1Password credential");
 
-        let output = Command::new("op")
-            .args(["read", reference, "--no-newline"])
-            .output()
-            .await
-            .context("failed to execute `op` CLI — is 1Password CLI installed?")?;
+        let _guard = self.cli.lock().await;
+        let output = run_cli(
+            Command::new("op").args(["read", reference, "--no-newline"]),
+            "op read",
+        )
+        .await?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);

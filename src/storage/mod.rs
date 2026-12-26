@@ -24,7 +24,7 @@ pub fn create_storage(config: &TokenStorageConfig) -> Result<Box<dyn TokenStorag
         Err(e) => {
             if let Some(ref fallback_type) = config.fallback {
                 warn!(
-                    error = %e,
+                    error = %format!("{e:#}"),
                     "primary token storage ({:?}) unavailable, falling back to {:?}",
                     config.storage_type,
                     fallback_type
@@ -50,7 +50,7 @@ fn create_storage_by_type(
             let path = config
                 .encrypted_file
                 .as_ref()
-                .and_then(|c| c.path.clone())
+                .and_then(|c| c.path.as_deref().map(crate::config::expand_tilde))
                 .unwrap_or_else(default_encrypted_file_path);
             let store = encrypted_file::EncryptedFileStorage::new(path)?;
             Ok(Box::new(store))

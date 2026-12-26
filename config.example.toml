@@ -4,17 +4,22 @@
 [server]
 host = "127.0.0.1"
 port = 3100
+# Extra host names under which clients reach the proxy. Loopback names, IP addresses and
+# `host` always work; anything else is rejected, to keep web pages from using the proxy.
+# allowed_hosts = ["proxy.lan"]
 
 # ── Upstream MCP Servers ─────────────────────────────────────────────
 # Each upstream gets a path prefix for routing.
 # Requests to http://127.0.0.1:3100/<path_prefix>/... are forwarded
-# to the upstream with the prefix stripped.
+# to the upstream with the prefix stripped. The prefix is a single path
+# segment made of letters, digits, '-', '_' and '.'.
 
 [[upstream]]
 name = "example-http"
 path_prefix = "/example"
 transport = "http"
 log_mcp_traffic = false
+# request_timeout_secs = 300   # how long to wait for an answer
 url = "https://api.example.com/mcp"
 
 [upstream.auth]
@@ -39,7 +44,7 @@ credential_ref = "op://Private/example-api/token"
 #
 # [upstream.auth]
 # method = "static"
-# header = "X-API-Key"
+# env_var = "API_KEY"          # the process receives the credential in this variable
 # credential_ref = "op://Private/local-server/api-key"
 
 # [[upstream]]
@@ -80,6 +85,7 @@ type = "onepassword"
 # database_path = "/path/to/passwords.kdbx"
 # password_env = "KEEPASS_PASSWORD"
 # key_file = "/path/to/keyfile"  # optional
+# References use [group/...]entry[/field]; the field defaults to Password.
 
 # [credential_provider]
 # type = "aws_secrets_manager"

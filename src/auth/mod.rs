@@ -17,7 +17,13 @@ pub trait AuthStrategy: Send + Sync {
     async fn get_auth_headers(&self) -> Result<Vec<(String, String)>>;
 
     /// Called when upstream returns 401 — gives the strategy a chance to refresh.
-    async fn handle_unauthorized(&self) -> Result<()>;
+    /// `rejected` are the headers the upstream refused.
+    async fn handle_unauthorized(&self, rejected: &[(String, String)]) -> Result<()>;
+
+    /// The page the user has to visit, while a login is waiting for them.
+    fn login_url(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Create an auth strategy from config.
@@ -95,11 +101,15 @@ impl AuthStrategy for CompositeAuth {
         Ok(headers)
     }
 
-    async fn handle_unauthorized(&self) -> Result<()> {
-        self.primary.handle_unauthorized().await?;
+    async fn handle_unauthorized(&self, rejected: &[(String, String)]) -> Result<()> {
+        self.primary.handle_unauthorized(rejected).await?;
         for extra in &self.extras {
-            extra.handle_unauthorized().await?;
+            extra.handle_unauthorized(rejected).await?;
         }
         Ok(())
+    }
+
+    fn login_url(&self) -> Option<String> {
+        self.primary.login_url()
     }
 }
